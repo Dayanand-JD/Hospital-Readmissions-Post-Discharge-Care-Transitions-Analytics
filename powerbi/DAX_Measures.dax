@@ -1,0 +1,202 @@
+/*==============================================================================
+  File:    DAX_Measures.dax
+  Purpose: Complete DAX measure library for Hospital Readmissions & Post-Discharge
+           Care Transitions Power BI Dashboard.
+  Setup:   Create a blank table named '_Measures' and organize measures into the
+           display folders indicated below.
+           Create 4 Numeric Range What-If Parameters under Modeling -> New Parameter:
+             1. 'Param Cost'       : Avg Readmission Cost ($10,000 to $25,000, step $500, default $15,200)
+             2. 'Param Reduction'  : Target Reduction % (0.00 to 0.35, step 0.01, default 0.15)
+             3. 'Param ERR Cutoff' : ERR Trigger Threshold (1.00 to 1.15, step 0.01, default 1.05)
+             4. 'Param RN Capacity': Monthly Cases Per RN (20 to 60, step 5, default 35)
+==============================================================================*/
+
+// -----------------------------------------------------------------------------
+// FOLDER: 01 Core Readmission Metrics
+// -----------------------------------------------------------------------------
+
+Evaluated Facilities =
+CALCULATE (
+    DISTINCTCOUNT ( Fact_HRRP_Readmissions[Facility_ID] ),
+    NOT ISBLANK ( Fact_HRRP_Readmissions[Excess_Readmission_Ratio] )
+)
+
+Penalized Facilities =
+CALCULATE (
+    DISTINCTCOUNT ( Fact_HRRP_Readmissions[Facility_ID] ),
+    Fact_HRRP_Readmissions[Excess_Readmission_Ratio] > 1.0000
+)
+
+% Facilities at Risk =
+DIVIDE ( [Penalized Facilities], [Evaluated Facilities], 0 )
+
+Avg ERR =
+AVERAGE ( Fact_HRRP_Readmissions[Excess_Readmission_Ratio] )
+
+Weighted Avg ERR =
+VAR TotalDischargesWithERR =
+    CALCULATE (
+        SUM ( Fact_HRRP_Readmissions[Number_of_Discharges] ),
+        NOT ISBLANK ( Fact_HRRP_Readmissions[Excess_Readmission_Ratio] )
+    )
+RETURN
+DIVIDE (
+    SUMX (
+        FILTER (
+            Fact_HRRP_Readmissions,
+            NOT ISBLANK ( Fact_HRRP_Readmissions[Excess_Readmission_Ratio] )
+                && NOT ISBLANK ( Fact_HRRP_Readmissions[Number_of_Discharges] )
+        ),
+        Fact_HRRP_Readmissions[Excess_Readmission_Ratio] * Fact_HRRP_Readmissions[Number_of_Discharges]
+    ),
+    TotalDischargesWithERR
+)
+
+Total Discharges =
+SUM ( Fact_HRRP_Readmissions[Number_of_Discharges] )
+
+Total Readmissions =
+SUM ( Fact_HRRP_Readmissions[Number_of_Readmissions] )
+
+Est Excess Readmissions =
+SUMX (
+    FILTER (
+        Fact_HRRP_Readmissions,
+        NOT ISBLANK ( Fact_HRRP_Readmissions[Number_of_Discharges] )
+            && Fact_HRRP_Readmissions[Predicted_Readmission_Rate] > Fact_HRRP_Readmissions[Expected_Readmission_Rate]
+    ),
+    ( Fact_HRRP_Readmissions[Predicted_Readmission_Rate] - Fact_HRRP_Readmissions[Expected_Readmission_Rate] )
+        / 100.0
+        * Fact_HRRP_Readmissions[Number_of_Discharges]
+)
+
+Penalized Measure Records =
+CALCULATE (
+    COUNTROWS ( Fact_HRRP_Readmissions ),
+    Fact_HRRP_Readmissions[Excess_Readmission_Ratio] > 1.0000
+)
+
+// -----------------------------------------------------------------------------
+// FOLDER: 02 Care Transition Risk & Priority Tiers
+// -----------------------------------------------------------------------------
+
+Outreach Priority Tier =
+VAR CurrentERR = [Avg ERR]
+RETURN
+SWITCH (
+    TRUE (),
+    ISBLANK ( CurrentERR ), "Insufficient Volume",
+    CurrentERR >= 1.1000,   "Tier 1 - Critical (24h RN Call)",
+    CurrentERR >  1.0000,   "Tier 2 - High (48h TCM Outreach)",
+    "Tier 3 - Standard Monitoring"
+)
+
+Tier 1 Critical Facilities =
+CALCULATE (
+    DISTINCTCOUNT ( Fact_HRRP_Readmissions[Facility_ID] ),
+    Fact_HRRP_Readmissions[Excess_Readmission_Ratio] >= 1.1000
+)
+
+Tier 2 High Facilities =
+VAR Tier1Set =
+    CALCULATETABLE (
+        VALUES ( Fact_HRRP_Readmissions[Facility_ID] ),
+        Fact_HRRP_Readmissions[Excess_Readmission_Ratio] >= 1.1000
+    )
+VAR Tier2Candidates =
+    CALCULATETABLE (
+        VALUES ( Fact_HRRP_Readmissions[Facility_ID] ),
+        Fact_HRRP_Readmissions[Excess_Readmission_Ratio] > 1.0000,
+        Fact_HRRP_Readmissions[Excess_Readmission_Ratio] < 1.1000
+    )
+RETURN
+COUNTROWS ( EXCEPT ( Tier2Candidates, Tier1Set ) )
+
+ERR Conditional Color =
+VAR CurrentERR = [Avg ERR]
+RETURN
+SWITCH (
+    TRUE (),
+    ISBLANK ( CurrentERR ), "#94A3B8",   // Muted Slate (Suppressed)
+    CurrentERR >= 1.1000,   "#B91C1C",   // Deep Crimson (Tier 1 Critical)
+    CurrentERR >  1.0000,   "#D97706",   // Amber (Tier 2 High)
+    "#0F766E"                            // Teal (At or Below Expected)
+)
+
+// -----------------------------------------------------------------------------
+// FOLDER: 03 Unplanned Visits & EDAC (Excess Days in Acute Care)
+// -----------------------------------------------------------------------------
+
+Avg EDAC Score =
+CALCULATE (
+    AVERAGE ( Fact_Unplanned_Visits[Score] ),
+    Dim_Measure[Program_Type] = "EDAC"
+)
+
+EDAC Worse Than Average Facilities =
+CALCULATE (
+    DISTINCTCOUNT ( Fact_Unplanned_Visits[Facility_ID] ),
+    Dim_Measure[Program_Type] = "EDAC",
+    CONTAINSSTRING ( Fact_Unplanned_Visits[Compared_To_National], "More Days" )
+)
+
+// -----------------------------------------------------------------------------
+// FOLDER: 04 TCM ROI & Nurse Caseload Simulator (What-If Driven)
+// -----------------------------------------------------------------------------
+
+Baseline Readmission Exposure ($) =
+[Est Excess Readmissions] * 'Param Cost'[Avg Readmission Cost Value]
+
+Triggered Facilities (Dynamic) =
+VAR Cutoff = 'Param ERR Cutoff'[ERR Trigger Threshold Value]
+RETURN
+CALCULATE (
+    DISTINCTCOUNT ( Fact_HRRP_Readmissions[Facility_ID] ),
+    Fact_HRRP_Readmissions[Excess_Readmission_Ratio] >= Cutoff
+)
+
+Triggered Est Excess Readmissions =
+VAR Cutoff = 'Param ERR Cutoff'[ERR Trigger Threshold Value]
+RETURN
+CALCULATE (
+    [Est Excess Readmissions],
+    Fact_HRRP_Readmissions[Excess_Readmission_Ratio] >= Cutoff
+)
+
+Projected Avoided Readmissions =
+[Triggered Est Excess Readmissions] * 'Param Reduction'[Target Reduction % Value]
+
+Projected Payer Savings ($) =
+[Projected Avoided Readmissions] * 'Param Cost'[Avg Readmission Cost Value]
+
+Post-Intervention Net Exposure ($) =
+[Baseline Readmission Exposure ($)] - [Projected Payer Savings ($)]
+
+Triggered Annualized Discharges =
+VAR Cutoff = 'Param ERR Cutoff'[ERR Trigger Threshold Value]
+VAR ThreeYearDischarges =
+    CALCULATE (
+        SUM ( Fact_HRRP_Readmissions[Number_of_Discharges] ),
+        Fact_HRRP_Readmissions[Excess_Readmission_Ratio] >= Cutoff
+    )
+RETURN
+DIVIDE ( ThreeYearDischarges, 3, 0 )
+
+Est Monthly Care Manager FTEs Needed =
+VAR MonthlyTriggeredDischarges = DIVIDE ( [Triggered Annualized Discharges], 12, 0 )
+RETURN
+CEILING (
+    DIVIDE ( MonthlyTriggeredDischarges, 'Param RN Capacity'[Monthly Cases Per RN Value], 0 ),
+    1
+)
+
+// -----------------------------------------------------------------------------
+// FOLDER: 05 Dynamic Narrative & Page Titles
+// -----------------------------------------------------------------------------
+
+Dynamic Network Subtitle =
+VAR StateSelection =
+    IF ( ISFILTERED ( Dim_Geography[State_Name] ), SELECTEDVALUE ( Dim_Geography[State_Name], "Multiple States" ), "National Network" )
+RETURN
+StateSelection & " | " & FORMAT ( [Penalized Facilities], "#,##0" ) & " of "
+    & FORMAT ( [Evaluated Facilities], "#,##0" ) & " Evaluated Hospitals Flagged for HRRP Penalty Exposure"

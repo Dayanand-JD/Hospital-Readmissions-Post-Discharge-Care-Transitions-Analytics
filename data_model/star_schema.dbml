@@ -1,0 +1,87 @@
+// Hospital Readmissions & Post-Discharge Care Transitions Star Schema
+// Paste directly into https://dbdiagram.io to generate the Entity-Relationship Diagram
+
+Project Hospital_Readmissions_Care_Transitions {
+  database_type: 'SQL Server'
+  Note: 'Dimensional Star Schema for CMS HRRP, Unplanned Hospital Visits (EDAC), and Payer Care Transitions Analytics.'
+}
+
+Table Dim_Geography {
+  State_Code char(2) [pk, note: '2-letter US state/territory code (e.g., AL, CA, TX)']
+  State_Name varchar(60) [not null]
+  Census_Region varchar(20) [not null, note: 'Northeast, Midwest, South, West, Territory']
+  Census_Division varchar(35) [not null]
+}
+
+Table Dim_Facility {
+  Facility_ID char(6) [pk, note: 'CMS Certification Number (CCN) preserved as 6-char text with leading zeros']
+  Facility_Name varchar(150) [not null, note: 'Title-cased hospital name']
+  Address varchar(150)
+  City varchar(80)
+  State_Code char(2) [not null, ref: > Dim_Geography.State_Code]
+  ZIP_Code varchar(10)
+  County_Name varchar(80)
+  Phone_Number varchar(20)
+  Hospital_Type varchar(80) [note: 'Acute Care Hospitals, Critical Access Hospitals, etc.']
+  Hospital_Ownership varchar(100) [note: 'Voluntary non-profit, Proprietary, Government, etc.']
+  Emergency_Services_Flag bit [note: '1 = Yes, 0 = No']
+  Overall_Star_Rating tinyint [note: 'CMS Overall Hospital Quality Star Rating (1 to 5, NULL if unrated)']
+  Star_Rating_Group varchar(20) [not null, note: '1 Star through 5 Stars, or Unrated']
+  READM_Measures_Count int
+  READM_Measures_Better int
+  READM_Measures_No_Diff int
+  READM_Measures_Worse int
+  Load_Timestamp datetime2 [default: `GETUTCDATE()`]
+}
+
+Table Dim_Measure {
+  Measure_Code varchar(40) [pk, note: 'Canonical CMS Measure ID (e.g., READM-30-HF-HRRP, EDAC_30_HF)']
+  Measure_Short_Name varchar(60) [not null, note: 'Clean display label (e.g., Heart Failure, COPD)']
+  Measure_Full_Description varchar(255) [not null]
+  Program_Type varchar(30) [not null, note: 'HRRP, EDAC, Unplanned Readmission, Outpatient Visit']
+  Clinical_Domain varchar(40) [not null, note: 'Cardiac, Respiratory, Orthopedic, General/Outpatient']
+  Condition_Group varchar(40) [not null, note: 'Conformed condition key linking HRRP & EDAC (AMI, HF, PN, COPD, CABG, HIP-KNEE, Other)']
+  Default_Outreach_SLA_Hours int [note: 'Recommended post-discharge RN outreach SLA (24, 48, or 72 hours)']
+  Is_HRRP_Penalty_Measure bit [not null, default: 0]
+}
+
+Table Fact_HRRP_Readmissions {
+  HRRP_Fact_Key bigint [pk, increment]
+  Facility_ID char(6) [not null, ref: > Dim_Facility.Facility_ID]
+  Measure_Code varchar(40) [not null, ref: > Dim_Measure.Measure_Code]
+  Number_of_Discharges int [note: 'NULL when suppressed by CMS']
+  Number_of_Readmissions int [note: 'NULL when Too Few to Report or N/A']
+  Excess_Readmission_Ratio decimal(10,4) [note: 'ERR > 1.0000 indicates worse-than-expected readmissions']
+  Predicted_Readmission_Rate decimal(10,4) [note: 'Risk-adjusted predicted readmission rate (%)']
+  Expected_Readmission_Rate decimal(10,4) [note: 'Risk-adjusted expected readmission rate (%)']
+  Est_Excess_Readmissions decimal(10,2) [note: 'Computed avoidable readmissions when Predicted > Expected']
+  Penalty_Exposure_Flag bit [not null, note: '1 if ERR > 1.0000, else 0']
+  Outreach_Priority_Tier varchar(40) [not null, note: 'Tier 1 - Critical, Tier 2 - High, Tier 3 - Standard, Insufficient Volume']
+  Footnote_Code varchar(20) [note: 'Raw CMS footnote explaining data suppression']
+  Start_Date date [not null]
+  End_Date date [not null]
+  Load_Timestamp datetime2 [default: `GETUTCDATE()`]
+
+  Indexes {
+    (Facility_ID, Measure_Code, Start_Date, End_Date) [unique, name: 'UQ_Fact_HRRP_Grain']
+  }
+}
+
+Table Fact_Unplanned_Visits {
+  Visit_Fact_Key bigint [pk, increment]
+  Facility_ID char(6) [not null, ref: > Dim_Facility.Facility_ID]
+  Measure_Code varchar(40) [not null, ref: > Dim_Measure.Measure_Code]
+  Compared_To_National varchar(80) [note: 'Better, No Different, Worse, Fewer/More Days Than Average, Not Available']
+  Denominator int [note: 'Eligible patient discharges/procedures; NULL if Not Available']
+  Score decimal(10,2) [note: 'EDAC excess days per 100 discharges, or RSRR %, or ratio']
+  Lower_Estimate decimal(10,2) [note: '95% CI lower bound']
+  Higher_Estimate decimal(10,2) [note: '95% CI upper bound']
+  Footnote_Code varchar(20)
+  Start_Date date [not null]
+  End_Date date [not null]
+  Load_Timestamp datetime2 [default: `GETUTCDATE()`]
+
+  Indexes {
+    (Facility_ID, Measure_Code, Start_Date, End_Date) [unique, name: 'UQ_Fact_Visits_Grain']
+  }
+}
